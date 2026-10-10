@@ -1,0 +1,43 @@
+seed: 42
+device: cuda:0
+
+data:
+  dataset: SSED_EOG
+  noise_path: ./data/SSED_multi_channel/Contaminated_Data.mat
+  EEG_path: ./data/SSED_multi_channel/Pure_Data.mat
+
+  channels: 19
+  seq_len: 512
+  sample_rate: 256
+
+  split_seed: 3407
+  train_ratio: 0.8
+  val_ratio: 0.1
+  test_ratio: 0.1
+
+  stride_train: 256
+  stride_eval: 256
+
+  train_offsets: [0, 64, 128, 192]
+  eval_offsets: [0]
+
+model:
+  in_ch: 19
+  seq_len: 512
+  fs: 256
+  base_channels: 64
+  ssafe_blocks: 3
+  heads: 4
+  dropout: 0.1
+  disc_base: 64
+
+
+train:
+  epochs: 400
+  batch_size: 128
+  num_workers: 4
+  lr: 5.0e-5
+  min_lr: 5.0e-6
+  alpha: 0.05
+  beta: 0.3
+  out_dir: runs/flanet_ssed_eog

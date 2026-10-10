@@ -1,0 +1,14 @@
+# ============================
+# 🧠 SSED Dataset Configuration
+# 用于加载含伪影 EEG 信号和对应干净标签的 .npy 文件
+# 完全参考原来EEGDfs的数据集配置
+# ============================
+
+# === 数据路径 ===
+X_path: ./data/SSED/ssed_noise.npy    # 含噪 EEG（输入信号）
+Y_path: ./data/SSED/ssed_eeg.npy    # 纯净 EEG（标签信号
+
+#数据形状
+channels: 1
+seq_len : 400
+sample_rate: 256

@@ -1,0 +1,32 @@
+seed: 3407
+experiment:
+  name: ART_UniversalMultiV1
+  model: art
+  data_config: experiments/universal_pretrain_v1/universal_multi_v1.yaml
+  deterministic_train: false
+  out_dir: output/universal_compare_v1/art_multi
+  channels: 19
+  seq_len: 512
+model:
+  target_sequence: noise
+  append_mode: zero
+  ignore_last_loss: true
+  num_layers: 2
+  d_model: 128
+  d_ff: 2048
+  heads: 8
+  dropout: 0.1
+train:
+  device: cuda:0
+  epochs: 60
+  batch_size: 32
+  test_batch_size: 32
+  lr: 0.01
+  weight_decay: 0.0
+  num_workers: 4
+  grad_clip: 1.0
+  eval_every: 1
+  early_patience: 10
+  early_min_delta: 0.0
+  benchmark_warmup_batches: 2
+  benchmark_batches: 20

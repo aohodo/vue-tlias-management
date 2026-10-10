@@ -1,0 +1,59 @@
+seed: 42
+
+dataset:
+  # Adapter for SSEDMutiChDataset.py.
+  # This loader reads two .mat files and returns TensorDataset(clean, noisy), shape [N, 19, 512].
+  type: ssed_eog_multich
+  EEG_path: /path/to/Pure_Data.mat
+  noise_path: /path/to/Contaminated_EOG.mat
+
+  split_seed: 42
+  train_ratio: 0.8
+  val_ratio: 0.1
+  test_ratio: 0.1
+  seq_len: 512
+  stride_train: 256
+  stride_eval: 256
+  train_offsets: [0, 64, 128, 192]
+  eval_offsets: [0]
+  target_fs: 256
+
+model:
+  sample_rate: 256
+  d_model: 64
+  nhead: 4
+  num_layers: 3
+  dim_feedforward: 256
+  dropout: 0.1
+  conv_blocks: 2
+  max_len: 4096
+  bands:
+    - [0, 4]
+    - [4, 8]
+    - [8, 13]
+    - [13, 30]
+    - [30, 50]
+    - [50, null]
+
+train:
+  out_dir: runs/band2cleanformer_ssed_eog
+  device: cuda
+  batch_size: 64
+  epochs: 200
+  lr: 1.0e-3
+  scheduler: none
+  min_lr: 1.0e-5
+  weight_decay: 0.0
+  num_workers: 4
+  pin_memory: true
+  amp: true
+  allow_tf32: true
+  matmul_precision: high
+  channel_mode: random_per_sample
+  eval_every: 2
+  eval_channel_chunk_size: 256
+  grad_clip: 1.0
+  early_patience: 30
+  benchmark_inference: true
+  benchmark_warmup_batches: 5
+  benchmark_batches: 30

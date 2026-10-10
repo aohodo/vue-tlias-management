@@ -1,0 +1,51 @@
+seed: 2026
+
+data:
+  noise_path: ./data/SSED_multi_channel/Contaminated_Data.mat
+  EEG_path: ./data/SSED_multi_channel/Pure_Data.mat
+
+  channels: 19
+  seq_len: 512
+  sample_rate: 256
+
+  split_seed: 3407
+  train_ratio: 0.8
+  val_ratio: 0.1
+  test_ratio: 0.1
+
+  stride_train: 256
+  stride_eval: 256
+
+  train_offsets: [0, 64, 128, 192]
+  eval_offsets: [0]
+
+model:
+  in_channels: 19
+  out_channels: 19
+  base_dim: 64
+  dropout: 0.2
+  ssd_backend: fallback   # fallback | mamba2 | auto
+  residual_output: false
+  d_state: 16
+
+train:
+  device: auto
+  batch_size: 128
+  epochs: 50
+  lr: 0.001
+  weight_decay: 0.01
+  num_workers: 0
+  amp: true
+  grad_clip: 1.0
+  save_dir: ./runs/denoisemamba_ssed
+  log_interval: 20
+  num_threads: 4
+
+scheduler:
+  name: ReduceLROnPlateau
+  mode: min
+  factor: 0.5
+  patience: 3
+
+loss:
+  name: mse

@@ -1,0 +1,77 @@
+# # ========================
+# # 🧠 Cold Diffusion EEG 配置文件
+# # 用于训练 + 测试统一管理
+# # ========================
+
+# # ==== 数据集配置 ====
+# # dataset_type: EEGDenoiseNet #支持 我们自己的数据集，EEGDenoiseNet，SSEG，接下来后续可以再main里面补充
+# dataset_type: SSED_M #支持 我们自己的数据集，EEGDenoiseNet，SSEG，接下来后续可以再main里面补充
+# model_type: OurModel #支持Model下面我写的任何玩意
+# epochs: 50
+# batch_size: 64 #EEGDnet 512 #SSED 64
+# lr: 1.0e-3
+# tuning: true                             # 是否启用调参
+# training: true           # True=训练模式；False=测试模式
+# iswandb: false                           # 是否开启 wandb 日志
+# gpu: 1
+# checkpoint_path: ./output/checkpoint_SSED_M_EOG/     # 模型保存路径
+# path_model: ./output/checkpoint_SSED_M_EOG/epoch_10_T85_trial_number2_linear_f0.0001_ColdDiffusion_.pt
+# device: cuda:1        # 或 'cpu'
+# # === Diffusion 参数 ===
+# T: 20              # 扩散总步数
+# scheduler_type: linear      # 调度器类型：linear 或 cosine
+# S: 0.001                    # cosine scheduler 的平滑系数 s
+# # === 损失函数类型 ===
+# loss_type: l1              # 支持: l1, l2, huber
+# # === ColdDiffusion 专属 ===
+# penalization: 3.0            # 第二维度loss惩罚项系数，建议 1.0～5.0
+# file_name: ColdDiffusion
+
+# T: 10
+# loss_type: l1
+
+# loss_stage1_weight: 0.4
+# loss_stage2_weight: 0.6
+
+# resample_t_in_loss: true
+
+# sampling_steps: 5
+# sampling_rho: 1.0
+
+
+# ==== 数据集配置 ====
+dataset_type: SSED_M
+model_type: OurModel
+
+# ==== 训练配置 ====
+epochs: 400
+batch_size: 64
+lr: 1.0e-3
+training: true
+tuning: true
+iswandb: false
+
+gpu: 0
+device: cuda:0
+
+checkpoint_path: ./output/checkpoint_SSED_M_EOG
+path_model: ./output/checkpoint_SSED_M_EOGbest.pt
+file_name: ColdDiffusion_CMPD_Universal
+
+# ==== Diffusion 参数 ====
+T: 10
+scheduler_type: cosine_alpha
+cosine_s: 0.008
+
+# ==== Sampling 参数 ====
+sampling_steps: 5
+sampling_rho: 1.0
+
+# ==== Loss ====
+loss_type: l1
+
+loss_stage1_weight: 0.35
+loss_stage2_weight: 0.45
+loss_endpoint_weight: 0.20
+
+resample_t_in_loss: true

@@ -1,35 +1,27 @@
-# vue-tlias-management
+# CEDAR
 
-This template should help get you started developing with Vue 3 in Vite.
+EEG denoising research workspace using cold diffusion, with comparison methods and downstream evaluation experiments.
 
-## Recommended IDE Setup
+## Source layout
 
-[VSCode](https://code.visualstudio.com/) + [Volar](https://marketplace.visualstudio.com/items?itemName=Vue.volar) (and disable Vetur) + [TypeScript Vue Plugin (Volar)](https://marketplace.visualstudio.com/items?itemName=Vue.vscode-typescript-vue-plugin).
+- `diffusion/`: diffusion processes and sampling implementations.
+- `models/`, `models_new/`: denoising model implementations.
+- `utils/`: dataset loaders, training, evaluation, and metrics.
+- `config/`: dataset, model, and diffusion configuration files.
+- `experiments/`: universal pretraining, Kaya zero-shot evaluation, and task adaptation.
+- `ComparedMethod/`: comparison implementations and dataset adapters.
+- `environment.yaml`: exported Conda environment dependencies.
 
-## Customize configuration
+## Setup
 
-See [Vite Configuration Reference](https://vitejs.dev/config/).
+Create the environment with `conda env create -f environment.yaml`, then activate the environment named in that file. Review the configuration and experiment-specific README files before running training or evaluation. Comparison methods may require their own requirements files.
 
-## Project Setup
+Datasets and pretrained checkpoints must be obtained separately and placed in the locations referenced by the relevant configuration. Local absolute paths in this source snapshot have been replaced with project-relative examples; configure those locations for your machine before running. Run scripts from the project or comparison-method directory expected by that script.
 
-```sh
-npm install
-```
+## Publication scope
 
-### Compile and Hot-Reload for Development
+This repository contains a sanitized source snapshot. Raw EEG recordings, subject metadata, derived datasets, predictions, checkpoints, experiment outputs, local editor history, logs, and archives are excluded. Files under local data and output directories are not included in this backup.
 
-```sh
-npm run dev
-```
+Third-party code and existing attribution are retained. See the comparison-method READMEs and [upstream README](docs/UPSTREAM_README.md) for origin information. No new license is granted for third-party material.
 
-### Compile and Minify for Production
-
-```sh
-npm run build
-```
-
-### Lint with [ESLint](https://eslint.org/)
-
-```sh
-npm run lint
-```
+This snapshot preserves research code, including legacy variants. Full training and numerical reproducibility have not been validated as part of publication.

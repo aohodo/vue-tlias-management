@@ -1,0 +1,25 @@
+--- a/experiments/kaya2018_zero_shot/scripts/audit_kaya_zero_shot_mi.py
++++ b/experiments/kaya2018_zero_shot/scripts/audit_kaya_zero_shot_mi.py
+@@ -11,17 +11,17 @@
+ RAW_DIR = EXP_DIR / "raw"
+ OUTPUT_DIR = EXP_DIR / "outputs" / "zero_shot_epoch80"
+ 
+-NPZ_PATH = OUTPUT_DIR / "sub1_run0_epoch80_180_300.npz"
++NPZ_PATH = OUTPUT_DIR / "sub1_run0_epoch80_0_full.npz"
+ EVENTS_PATH = RAW_DIR / "sub-1_ses-0_task-imagery_run-0_events.tsv"
+ 
+-OUT_CSV = OUTPUT_DIR / "sub1_run0_epoch80_180_300_mi_audit.csv"
+-OUT_TXT = OUTPUT_DIR / "sub1_run0_epoch80_180_300_mi_audit.txt"
++OUT_CSV = OUTPUT_DIR / "sub1_run0_epoch80_0_full_mi_audit.csv"
++OUT_TXT = OUTPUT_DIR / "sub1_run0_epoch80_0_full_mi_audit.txt"
+ 
+ FS = 256
+ SEQ_LEN = 512
+ STRIDE = 256
+-START_SEC = 180.0
+-END_SEC = 300.0
++START_SEC = 0.0
++END_SEC = 3358.0
+ 
+ CHANNELS = [
+     "Fp1", "Fp2", "F3", "F4", "C3", "C4", "P3", "P4", "O1", "O2",

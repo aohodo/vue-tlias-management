@@ -1,0 +1,209 @@
+--- /dev/null	2026-08-11 13:33:46.534560869 +0000
++++ b/experiments/kaya2018_zero_shot/scripts/run_kaya_zero_shot.py	2026-08-11 13:37:36.217075106 +0000
+@@ -0,0 +1,206 @@
++#!/usr/bin/env python3
++from pathlib import Path
++import argparse
++import json
++import sys
++
++import mne
++import numpy as np
++import torch
++import yaml
++from scipy.signal import butter, filtfilt, resample
++
++ROOT = Path(__file__).resolve().parents[3]
++sys.path.insert(0, str(ROOT))
++
++from diffuison.COLD import ColdDiffusion
++from models_new.denoising_model_eegdnet import DualBranchDenoisingModel
++
++CHANNELS = [
++    "Fp1", "Fp2", "F3", "F4", "C3", "C4", "P3", "P4", "O1", "O2",
++    "F7", "F8", "T3", "T4", "T5", "T6", "Fz", "Cz", "Pz",
++]
++FS_IN = 200
++FS_MODEL = 256
++SEQ_LEN = 512
++STRIDE = 256
++EPS = 1e-8
++
++
++def preprocess(x: np.ndarray) -> np.ndarray:
++    n = int(x.shape[1] * FS_MODEL / FS_IN)
++    y = np.zeros((x.shape[0], n), dtype=np.float32)
++    for c in range(x.shape[0]):
++        y[c] = resample(x[c], n).astype(np.float32)
++
++    b, a = butter(5, [0.5 / FS_MODEL * 2, 40.0 / FS_MODEL * 2], btype="bandpass")
++    for c in range(y.shape[0]):
++        y[c] = filtfilt(b, a, y[c]).astype(np.float32)
++    return y
++
++
++def make_windows(x: np.ndarray):
++    starts = np.arange(0, x.shape[1] - SEQ_LEN + 1, STRIDE, dtype=np.int64)
++    windows = np.stack([x[:, s:s + SEQ_LEN] for s in starts]).astype(np.float32)
++
++    means = windows.mean(axis=(1, 2), keepdims=True).astype(np.float32)
++    stds = windows.std(axis=(1, 2), keepdims=True).astype(np.float32)
++    stds[~np.isfinite(stds) | (stds < EPS)] = 1.0
++    normalized = ((windows - means) / stds).astype(np.float32)
++    return starts, windows, normalized, means, stds
++
++
++def overlap_add(windows: np.ndarray, starts: np.ndarray, total_len: int) -> np.ndarray:
++    out = np.zeros((windows.shape[1], total_len), dtype=np.float64)
++    count = np.zeros(total_len, dtype=np.float64)
++    for w, s in zip(windows, starts):
++        out[:, s:s + SEQ_LEN] += w
++        count[s:s + SEQ_LEN] += 1.0
++    valid = count > 0
++    out[:, valid] /= count[valid]
++    return out.astype(np.float32)
++
++
++def run_batches(diffusion, windows, batch_size, mode):
++    direct_out = []
++    sample_out = []
++    for start in range(0, len(windows), batch_size):
++        xb = torch.from_numpy(windows[start:start + batch_size]).float().to(diffusion.device)
++        if mode in {"direct", "both"}:
++            direct_out.append(diffusion.direct_denoising(xb).detach().cpu().numpy())
++        if mode in {"sample", "both"}:
++            _, sampled = diffusion.sample(xb, batch_size=xb.shape[0])
++            sample_out.append(sampled.detach().cpu().numpy())
++
++    direct = np.concatenate(direct_out, axis=0).astype(np.float32) if direct_out else None
++    sampled = np.concatenate(sample_out, axis=0).astype(np.float32) if sample_out else None
++    return direct, sampled
++
++
++def stats(name, x):
++    if x is None:
++        return None
++    abs_x = np.abs(x)
++    result = {
++        "shape": list(x.shape),
++        "mean": float(np.mean(x)),
++        "std": float(np.std(x)),
++        "abs_p99": float(np.percentile(abs_x, 99)),
++        "abs_p999": float(np.percentile(abs_x, 99.9)),
++        "max_abs": float(np.max(abs_x)),
++        "nan": int(np.isnan(x).sum()),
++        "inf": int(np.isinf(x).sum()),
++    }
++    print(f"{name}: {result}")
++    return result
++
++
++def main():
++    exp = ROOT / "experiments" / "kaya2018_zero_shot"
++    parser = argparse.ArgumentParser()
++    parser.add_argument(
++        "--checkpoint",
++        default=str(ROOT / "output/universal_pretrain_v1/multi/epoch_80_T12_trial_number0_cosine_alpha_f10_UniversalMultiV1_.pt"),
++    )
++    parser.add_argument("--config", default=str(ROOT / "experiments/universal_pretrain_v1/universal_multi_v1.yaml"))
++    parser.add_argument("--bdf", default=str(exp / "raw/sub-1_ses-0_task-imagery_run-0_eeg.bdf"))
++    parser.add_argument("--start-sec", type=float, default=180.0)
++    parser.add_argument("--end-sec", type=float, default=300.0)
++    parser.add_argument("--batch-size", type=int, default=32)
++    parser.add_argument("--mode", choices=["direct", "sample", "both"], default="both")
++    args = parser.parse_args()
++
++    device = "cuda:0" if torch.cuda.is_available() else "cpu"
++    print("device     :", device)
++    print("checkpoint :", args.checkpoint)
++
++    with open(args.config, "r", encoding="utf-8") as f:
++        cfg = yaml.safe_load(f)
++    tc = dict(cfg["training"])
++    tc["device"] = device
++    tc["s"] = float(tc.get("cosine_s", 0.008))
++
++    raw = mne.io.read_raw_bdf(args.bdf, preload=False, verbose="ERROR")
++    if raw.ch_names != CHANNELS:
++        raise RuntimeError(f"Channel order mismatch:\nexpected={CHANNELS}\nactual={raw.ch_names}")
++    if float(raw.info["sfreq"]) != FS_IN:
++        raise RuntimeError(f"Expected {FS_IN} Hz, got {raw.info['sfreq']}")
++
++    start_native = int(round(args.start_sec * FS_IN))
++    stop_native = None if args.end_sec < 0 else int(round(args.end_sec * FS_IN))
++    x = raw.get_data(start=start_native, stop=stop_native).astype(np.float32)
++    print("raw slice  :", x.shape)
++
++    x = preprocess(x)
++    print("processed  :", x.shape)
++
++    starts, physical_windows, input_norm, means, stds = make_windows(x)
++    print("windows    :", input_norm.shape, "stride=", STRIDE)
++    stats("input_norm", input_norm)
++
++    model = DualBranchDenoisingModel(
++        int(cfg["dataset"]["channels"]),
++        int(cfg["model"].get("features", 64)),
++    )
++    diffusion = ColdDiffusion(model, tc).to(device)
++
++    state = torch.load(args.checkpoint, map_location=device)
++    diffusion.load_state_dict(state, strict=True)
++    diffusion.eval()
++    print("checkpoint : strict load PASS")
++
++    direct_norm, sample_norm = run_batches(diffusion, input_norm, args.batch_size, args.mode)
++    summary = {
++        "checkpoint": str(Path(args.checkpoint).resolve()),
++        "checkpoint_role": "provisional_epoch80_smoke_test",
++        "start_sec": args.start_sec,
++        "end_sec": args.end_sec,
++        "fs_input": FS_IN,
++        "fs_model": FS_MODEL,
++        "seq_len": SEQ_LEN,
++        "stride": STRIDE,
++        "normalization": "whole-window noisy_std_centered over [19,512]",
++        "reference": "unchanged from Kaya BDF",
++        "input": stats("input_norm_final", input_norm),
++        "direct": stats("direct_norm", direct_norm),
++        "sample": stats("sample_norm", sample_norm),
++    }
++
++    arrays = {
++        "starts": starts,
++        "processed_input_v": x,
++        "physical_windows_v": physical_windows,
++        "input_norm": input_norm,
++        "window_mean_v": means[:, 0, 0],
++        "window_std_v": stds[:, 0, 0],
++    }
++
++    # Training targets are clean-centered and scaled by noisy std. Therefore the
++    # physically scaled output below restores scale only; it does NOT invent a
++    # clean DC/mean that is not identifiable from real noisy input.
++    if direct_norm is not None:
++        direct_centered_v = direct_norm * stds
++        arrays["direct_norm"] = direct_norm
++        arrays["direct_centered_v"] = direct_centered_v
++        arrays["direct_ola_centered_v"] = overlap_add(direct_centered_v, starts, x.shape[1])
++    if sample_norm is not None:
++        sample_centered_v = sample_norm * stds
++        arrays["sample_norm"] = sample_norm
++        arrays["sample_centered_v"] = sample_centered_v
++        arrays["sample_ola_centered_v"] = overlap_add(sample_centered_v, starts, x.shape[1])
++
++    tag_end = "full" if args.end_sec < 0 else f"{int(args.end_sec)}"
++    stem = f"sub1_run0_epoch80_{int(args.start_sec)}_{tag_end}"
++    out_dir = exp / "outputs" / "zero_shot_epoch80"
++    out_dir.mkdir(parents=True, exist_ok=True)
++    npz_path = out_dir / f"{stem}.npz"
++    json_path = out_dir / f"{stem}_summary.json"
++    np.savez_compressed(npz_path, **arrays)
++    json_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
++
++    print("saved npz  :", npz_path)
++    print("saved json :", json_path)
++
++
++if __name__ == "__main__":
++    main()

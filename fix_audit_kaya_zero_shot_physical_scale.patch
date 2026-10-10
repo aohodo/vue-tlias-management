@@ -1,0 +1,82 @@
+--- a/experiments/kaya2018_zero_shot/scripts/audit_kaya_zero_shot_mi.py
++++ b/experiments/kaya2018_zero_shot/scripts/audit_kaya_zero_shot_mi.py
+@@ -233,39 +233,49 @@
+ 
+     print("NPZ keys:", npz.files)
+ 
+-    input_w, input_key = pick_array(
++    # IMPORTANT:
++    # Do physiology in physical scale, not on independently normalized
++    # [19,512] windows. Window-wise normalization changes scale from one
++    # window to the next and can distort task-vs-baseline power ratios when
++    # an event crosses window boundaries.
++    raw_cont, raw_key = pick_array(
+         npz,
+-        ["input_norm", "windows_norm", "input_windows_norm", "input"],
+-    )
+-    direct_w, direct_key = pick_array(
++        ["processed_input_v"],
++    )
++    direct_cont, direct_key = pick_array(
+         npz,
+-        ["direct_norm", "direct_windows_norm", "direct"],
+-    )
+-    sample_w, sample_key = pick_array(
++        ["direct_ola_centered_v"],
++    )
++    sample_cont, sample_key = pick_array(
+         npz,
+-        ["sample_norm", "sample_windows_norm", "sample"],
+-    )
+-
+-    print("selected keys:")
+-    print("  raw   :", input_key, input_w.shape)
+-    print("  direct:", direct_key, direct_w.shape)
+-    print("  sample:", sample_key, sample_w.shape)
++        ["sample_ola_centered_v"],
++    )
++
++    print("selected physical-scale keys:")
++    print("  raw   :", raw_key, raw_cont.shape)
++    print("  direct:", direct_key, direct_cont.shape)
++    print("  sample:", sample_key, sample_cont.shape)
+ 
+     for name, arr in (
+-        ("raw", input_w),
+-        ("direct", direct_w),
+-        ("sample", sample_w),
++        ("raw", raw_cont),
++        ("direct", direct_cont),
++        ("sample", sample_cont),
+     ):
+-        if arr.ndim != 3 or arr.shape[1:] != (19, 512):
++        if arr.ndim != 2 or arr.shape[0] != 19:
+             raise RuntimeError(
+-                f"{name} expected [N,19,512], got {arr.shape}"
++                f"{name} expected [19,T], got {arr.shape}"
+             )
+         if not np.all(np.isfinite(arr)):
+             raise RuntimeError(f"{name} contains NaN/Inf")
+ 
+-    raw_cont = overlap_add(input_w, STRIDE)
+-    direct_cont = overlap_add(direct_w, STRIDE)
+-    sample_cont = overlap_add(sample_w, STRIDE)
++    if not (
++        raw_cont.shape[1]
++        == direct_cont.shape[1]
++        == sample_cont.shape[1]
++    ):
++        raise RuntimeError(
++            "raw/direct/sample continuous lengths do not match"
++        )
+ 
+     print()
+     print("continuous shapes:")
+@@ -308,6 +318,7 @@
+         f"NPZ: {NPZ_PATH}",
+         f"Windowing: seq_len={SEQ_LEN}, stride={STRIDE}",
+         f"Range: {START_SEC}-{END_SEC} s",
++        "Physiology scale: physical volts; denoised outputs are de-normalized centered volts",
+         "",
+         *text_blocks,
+     ]

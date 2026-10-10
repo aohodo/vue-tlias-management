@@ -1,0 +1,16 @@
+train:
+  feats: 32
+  epochs: 200
+  batch_size: 64
+  lr: 0.001
+diffusion:
+  beta_start: 0.0001
+  beta_end: 0.02
+  num_steps: 500
+  schedule: linear
+model:
+  feats: 32
+  d_ff: 512
+  d_k: 32
+  d_v: 32
+  n_heads: 1

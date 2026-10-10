@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.pt
+*.pth
+*.npz
+runs/*
+!runs/.gitkeep
+data/SSED_multi_channel/*.mat
+.DS_Store

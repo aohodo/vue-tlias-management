@@ -1,0 +1,15 @@
+# ========= EEG 数据集配置 =========
+
+# 数据路径（建议为文件夹路径，程序内部补文件名）
+file_path: ./data/MI_openBCI/
+# SNR 范围（单位：dB）
+snr_range: [-7.0, 2.0]
+# 数据随机重排组合次数（决定训练集扩展倍数）
+combin_num: 11
+# 训练集比例（其余划分为测试）
+train_per: 0.9
+
+#数据形状
+channels: 15
+seq_len : 256
+sample_rate : 125

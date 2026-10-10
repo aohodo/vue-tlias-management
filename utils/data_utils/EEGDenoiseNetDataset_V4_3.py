@@ -1,0 +1,873 @@
+"""
+EEGDenoiseNet realistic single-channel EMG loader.
+
+Drop-in interface:
+    get_EEGDenoiseNet_dataset(config) -> train_set, val_set, test_set
+
+Return convention:
+    TensorDataset(clean, noisy)
+
+Design goals:
+    1) Use EEGDenoiseNet only:
+        EEG_all_epochs.npy + EMG_all_epochs.npy / EOG_all_epochs.npy
+    2) Keep the external API unchanged.
+    3) For EMG, avoid treating -7 dB as the normal operating condition.
+       Use a realistic SNR mixture dominated by mild-to-moderate contamination,
+       with a small severe-contamination tail.
+    4) Keep true RMS-dB mixing:
+        coeff = RMS(eeg) / (RMS(noise) * 10^(snr_db / 20))
+    5) Add mild single-channel realism controls:
+        - optional FFT band shaping for EMG
+        - robust EMG centering / scaling
+        - local RMS cap
+        - peak-ratio cap
+    6) Keep output shape:
+        clean/noisy: [N, 1, 512]
+
+Recommended minimal config:
+    {
+        "file_path": "./data/EEGDenoiseNet",
+        "noise_type": "EMG",
+        "combin_num": 11,
+        "seed": 42
+    }
+
+Optional realistic EMG config keys:
+    realistic_emg: bool = True
+    SNR_MIXTURE:
+        - [0.10, 12.0, 22.0]
+        - [0.20, 6.0, 12.0]
+        - [0.30, 2.0, 6.0]
+        - [0.25, -2.0, 2.0]
+        - [0.10, -5.0, -2.0]
+        - [0.05, -8.0, -5.0]
+    test_snr_mode: "grid" or "mixture" = "grid"
+    test_snr_grid: [-7.0, -5.0, -2.0, 0.0, 2.0, 6.0, 12.0]
+"""
+
+from __future__ import annotations
+
+import os
+import random
+import math
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+from torch.utils.data import TensorDataset
+
+try:
+    import yaml
+except ImportError:  # yaml loading is optional; dict config still works.
+    yaml = None
+
+
+DEFAULT_SEED = 42
+EPS = 1e-8
+
+# Realistic single-channel EMG distribution.
+# Most samples are mild/moderate. Severe low-SNR samples are a small tail.
+DEFAULT_EMG_SNR_MIXTURE = [
+    [0.10, 12.0, 22.0],   # very mild
+    [0.20, 6.0, 12.0],    # mild
+    [0.30, 2.0, 6.0],     # moderate
+    [0.25, -2.0, 2.0],    # clear contamination
+    [0.10, -5.0, -2.0],   # strong
+    [0.05, -8.0, -5.0],   # severe tail
+]
+
+DEFAULT_TEST_SNR_GRID = [-7.0, -5.0, -2.0, 0.0, 2.0, 6.0, 12.0]
+
+
+# ============================================================
+# Basic utilities
+# ============================================================
+def _cfg(config: Dict[str, Any], *keys: str, default: Any = None) -> Any:
+    """Case-tolerant config getter."""
+    for k in keys:
+        if k in config:
+            return config[k]
+    return default
+
+
+def _as_2d(x: np.ndarray, name: str) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float32)
+    x = np.squeeze(x)
+    if x.ndim != 2:
+        raise ValueError(f"{name} must be 2D after squeeze, got shape={x.shape}")
+    return x.astype(np.float32)
+
+
+def _filter_valid(x: np.ndarray, name: str) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float32)
+    keep = np.isfinite(x).all(axis=1) & (np.std(x.astype(np.float64), axis=1) > 1e-8)
+    dropped = int(np.sum(~keep))
+    if dropped > 0:
+        print(f"[WARN] {name}: dropped {dropped}/{len(x)} invalid or flat epochs")
+    x = x[keep]
+    if len(x) == 0:
+        raise ValueError(f"All epochs in {name} were filtered out.")
+    return x.astype(np.float32)
+
+
+def _random_signal(signal: np.ndarray, combin_num: int) -> np.ndarray:
+    """
+    EEGDenoiseNet-style random recombination.
+    Input:  [N, L]
+    Output: [N * combin_num, L]
+    """
+    signal = np.asarray(signal, dtype=np.float32)
+    out = []
+    for _ in range(int(combin_num)):
+        perm = np.random.permutation(signal.shape[0])
+        out.append(signal[perm])
+    return np.concatenate(out, axis=0).astype(np.float32)
+
+
+def _rms(x: np.ndarray) -> float:
+    x = np.asarray(x, dtype=np.float64)
+    return math.sqrt(float(np.mean(x ** 2)) + 1e-12)
+
+
+def _safe_cc(a: np.ndarray, b: np.ndarray) -> float:
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    if np.std(a) < EPS or np.std(b) < EPS:
+        return 0.0
+    aa = a - np.mean(a)
+    bb = b - np.mean(b)
+    denom = np.sqrt(np.sum(aa ** 2)) * np.sqrt(np.sum(bb ** 2)) + 1e-12
+    val = float(np.sum(aa * bb) / denom)
+    return val if np.isfinite(val) else 0.0
+
+
+def _robust_normalize_1d(x: np.ndarray, eps: float = 1e-8) -> np.ndarray:
+    """
+    Median/MAD normalization for a single epoch.
+    This removes arbitrary EMG amplitude scale before true-dB mixing.
+    The final artifact amplitude is still controlled by the sampled SNR.
+    """
+    x = np.asarray(x, dtype=np.float32)
+    med = float(np.median(x))
+    centered = x - med
+    mad = float(np.median(np.abs(centered)))
+    scale = 1.4826 * mad
+    if (not np.isfinite(scale)) or scale < eps:
+        scale = _rms(centered)
+    if (not np.isfinite(scale)) or scale < eps:
+        scale = 1.0
+    return (centered / scale).astype(np.float32)
+
+
+def _smooth_fft_band_shape_1d(
+    x: np.ndarray,
+    fs: float,
+    lowcut: float,
+    highcut: float,
+    transition_hz: float = 3.0,
+) -> np.ndarray:
+    """
+    Soft FFT band shaping without scipy dependency.
+    This is not a strict zero-phase clinical filter; it is a lightweight
+    artifact-shaping step for data simulation.
+    """
+    x = np.asarray(x, dtype=np.float32)
+    if fs <= 0:
+        return x.astype(np.float32)
+
+    nyq = fs * 0.5
+    lowcut = max(0.0, float(lowcut))
+    highcut = min(float(highcut), nyq - 1e-3)
+    if highcut <= lowcut:
+        return x.astype(np.float32)
+
+    freqs = np.fft.rfftfreq(x.shape[-1], d=1.0 / float(fs))
+    transition_hz = max(float(transition_hz), 1e-3)
+
+    z_low = np.clip(-(freqs - lowcut) / transition_hz, -60, 60)
+    z_high = np.clip((freqs - highcut) / transition_hz, -60, 60)
+
+    low_resp = 1.0 / (1.0 + np.exp(z_low))
+    high_resp = 1.0 / (1.0 + np.exp(z_high))
+    response = (low_resp * high_resp).astype(np.float32)
+
+    spec = np.fft.rfft(x)
+    y = np.fft.irfft(spec * response, n=x.shape[-1]).astype(np.float32)
+    return y
+
+
+# ============================================================
+# Loading and splitting
+# ============================================================
+def _load_eegdenoisenet_arrays(file_path: str, noise_type: str, seed: int):
+    noise_type = str(noise_type).upper()
+
+    if noise_type == "EOG":
+        eeg_path = os.path.join(file_path, "EEG_all_epochs.npy")
+        noise_path = os.path.join(file_path, "EOG_all_epochs.npy")
+    elif noise_type == "EMG":
+        # Prefer 512Hz-specific files if present, otherwise use standard files.
+        eeg_512 = os.path.join(file_path, "EEG_all_epochs_512hz.npy")
+        emg_512 = os.path.join(file_path, "EMG_all_epochs_512hz.npy")
+        if os.path.exists(eeg_512) and os.path.exists(emg_512):
+            eeg_path = eeg_512
+            noise_path = emg_512
+        else:
+            eeg_path = os.path.join(file_path, "EEG_all_epochs.npy")
+            noise_path = os.path.join(file_path, "EMG_all_epochs.npy")
+    else:
+        raise ValueError(f"noise_type must be 'EMG' or 'EOG', got {noise_type}")
+
+    EEG_all = _as_2d(np.load(eeg_path, allow_pickle=True), "EEG_all")
+    noise_all = _as_2d(np.load(noise_path, allow_pickle=True), f"{noise_type}_all")
+
+    EEG_all = _filter_valid(EEG_all, "EEG_all")
+    noise_all = _filter_valid(noise_all, f"{noise_type}_all")
+
+    # Shuffle once before alignment.
+    np.random.seed(seed)
+    EEG_all = _random_signal(EEG_all, 1)
+
+    np.random.seed(seed + 17)
+    noise_all = _random_signal(noise_all, 1)
+
+    # EEGDenoiseNet EMG may have more artifact epochs than EEG epochs.
+    # Reuse EEG epochs to align lengths, consistent with common usage.
+    if noise_all.shape[0] > EEG_all.shape[0]:
+        rng = np.random.default_rng(seed + 33)
+        reuse_num = noise_all.shape[0] - EEG_all.shape[0]
+        reuse_idx = rng.choice(EEG_all.shape[0], size=reuse_num, replace=True)
+        EEG_all = np.concatenate([EEG_all, EEG_all[reuse_idx]], axis=0)
+    else:
+        EEG_all = EEG_all[:noise_all.shape[0]]
+        noise_all = noise_all[:EEG_all.shape[0]]
+
+    assert EEG_all.shape[0] == noise_all.shape[0], (EEG_all.shape, noise_all.shape)
+    return EEG_all.astype(np.float32), noise_all.astype(np.float32), eeg_path, noise_path
+
+
+def _resolve_split_ratio(config: Dict[str, Any]) -> Tuple[float, float, float]:
+    """
+    Resolve train/val/test split ratio.
+
+    Recommended YAML:
+        split_ratio: [0.8, 0.1, 0.1]
+
+    Backward-compatible YAML:
+        train_per: 0.8
+        val_per: 0.1
+        # test_per is inferred as 1 - train_per - val_per
+
+    Note:
+        The old single value train_per: 0.9 only described train/test splitting.
+        This loader returns train/val/test, so val_per is needed if split_ratio is not used.
+    """
+    split_ratio = _cfg(config, "split_ratio", "SPLIT_RATIO", default=None)
+    if split_ratio is not None:
+        if len(split_ratio) != 3:
+            raise ValueError(f"split_ratio must be [train, val, test], got {split_ratio}")
+        train_per, val_per, test_per = map(float, split_ratio)
+    else:
+        train_per = float(_cfg(config, "train_per", "TRAIN_PER", default=0.8))
+        val_per = float(_cfg(config, "val_per", "VAL_PER", default=0.1))
+        test_per_cfg = _cfg(config, "test_per", "TEST_PER", default=None)
+        test_per = float(test_per_cfg) if test_per_cfg is not None else 1.0 - train_per - val_per
+
+    ratio = np.asarray([train_per, val_per, test_per], dtype=np.float64)
+    if np.any(~np.isfinite(ratio)) or np.any(ratio < 0):
+        raise ValueError(f"Invalid split ratio: train={train_per}, val={val_per}, test={test_per}")
+    if ratio.sum() <= 0:
+        raise ValueError(f"Split ratio sums to zero: {ratio.tolist()}")
+
+    ratio = ratio / ratio.sum()
+
+    # Keep all three sets non-empty for normal dataset sizes.
+    return float(ratio[0]), float(ratio[1]), float(ratio[2])
+
+
+def _split_by_ratio(eeg: np.ndarray, noise: np.ndarray, config: Dict[str, Any]):
+    n = eeg.shape[0]
+    train_per, val_per, test_per = _resolve_split_ratio(config)
+
+    n_train = int(round(n * train_per))
+    n_val = int(round(n * val_per))
+
+    # Avoid empty val/test when the dataset is reasonably large.
+    if n >= 3:
+        n_train = min(max(n_train, 1), n - 2)
+        n_val = min(max(n_val, 1), n - n_train - 1)
+
+    train_eeg = eeg[:n_train]
+    train_noise = noise[:n_train]
+
+    val_eeg = eeg[n_train:n_train + n_val]
+    val_noise = noise[n_train:n_train + n_val]
+
+    test_eeg = eeg[n_train + n_val:]
+    test_noise = noise[n_train + n_val:]
+
+    return train_eeg, train_noise, val_eeg, val_noise, test_eeg, test_noise
+
+
+# ============================================================
+# SNR sampling
+# ============================================================
+def _validate_mixture(mixture: Sequence[Sequence[float]]) -> List[List[float]]:
+    if not mixture:
+        raise ValueError("SNR_MIXTURE is empty")
+
+    parsed = []
+    for item in mixture:
+        if len(item) != 3:
+            raise ValueError(f"Each SNR_MIXTURE item must be [prob, lo, hi], got {item}")
+        p, lo, hi = float(item[0]), float(item[1]), float(item[2])
+        if p < 0:
+            raise ValueError(f"SNR_MIXTURE probability must be non-negative, got {item}")
+        if hi < lo:
+            raise ValueError(f"SNR_MIXTURE hi must be >= lo, got {item}")
+        parsed.append([p, lo, hi])
+
+    total = sum(x[0] for x in parsed)
+    if total <= 0:
+        raise ValueError("SNR_MIXTURE probabilities sum to zero")
+    return parsed
+
+
+def _sample_snr_values(config: Dict[str, Any], rng: np.random.Generator, n: int, noise_type: str) -> np.ndarray:
+    noise_type = str(noise_type).upper()
+    realistic_emg = bool(_cfg(config, "realistic_emg", "REALISTIC_EMG", default=(noise_type == "EMG")))
+
+    mixture = _cfg(config, "SNR_MIXTURE", "snr_mixture", default=None)
+    if mixture is None and realistic_emg and noise_type == "EMG":
+        mixture = DEFAULT_EMG_SNR_MIXTURE
+
+    if mixture is not None:
+        mixture = _validate_mixture(mixture)
+        probs = np.asarray([x[0] for x in mixture], dtype=np.float64)
+        probs = probs / probs.sum()
+        idx = rng.choice(len(mixture), size=n, p=probs)
+
+        snrs = np.zeros((n,), dtype=np.float32)
+        for k, (_, lo, hi) in enumerate(mixture):
+            mask = idx == k
+            if np.any(mask):
+                snrs[mask] = rng.uniform(lo, hi, size=int(np.sum(mask))).astype(np.float32)
+        return snrs.astype(np.float32)
+
+    # Fallback: legacy uniform SNR range.
+    snr_range = _cfg(config, "snr_range", "SNR_RANGE", default=None)
+    if snr_range is None:
+        snr_range = (-7.0, 4.0) if noise_type == "EMG" else (-7.0, 2.0)
+    lo, hi = float(snr_range[0]), float(snr_range[1])
+    return rng.uniform(lo, hi, size=n).astype(np.float32)
+
+
+def _get_test_snr_grid(config: Dict[str, Any]) -> np.ndarray:
+    grid = _cfg(config, "test_snr_grid", "TEST_SNR_GRID", default=DEFAULT_TEST_SNR_GRID)
+    return np.asarray([float(x) for x in grid], dtype=np.float32)
+
+
+# ============================================================
+# EMG preprocessing and mixing
+# ============================================================
+def _preprocess_noise_epoch(
+    noise: np.ndarray,
+    config: Dict[str, Any],
+    noise_type: str,
+) -> np.ndarray:
+    noise_type = str(noise_type).upper()
+    x = np.asarray(noise, dtype=np.float32).copy()
+
+    if noise_type != "EMG":
+        return x
+
+    realistic_emg = bool(_cfg(config, "realistic_emg", "REALISTIC_EMG", default=True))
+    if not realistic_emg:
+        return x
+
+    # Demean/center.
+    if bool(_cfg(config, "emg_center", "EMG_CENTER", default=True)):
+        x = x - np.median(x)
+
+    # Mild band shaping. This is useful because realistic scalp EMG contamination
+    # mainly affects beta/gamma-related bands, but overlaps with EEG.
+    if bool(_cfg(config, "emg_fft_bandpass", "EMG_FFT_BANDPASS", default=True)):
+        fs = float(_cfg(config, "sample_rate", "SAMPLE_RATE", "fs", "FS", default=256))
+        band = _cfg(config, "emg_bandpass", "EMG_BANDPASS", default=[8.0, 40.0])
+        transition = float(_cfg(config, "emg_band_transition_hz", "EMG_BAND_TRANSITION_HZ", default=3.0))
+        x = _smooth_fft_band_shape_1d(x, fs=fs, lowcut=float(band[0]), highcut=float(band[1]), transition_hz=transition)
+
+    # Robust normalization removes arbitrary source amplitude.
+    # The final artifact amplitude is set later by true-dB mixing.
+    if bool(_cfg(config, "emg_robust_normalize", "EMG_ROBUST_NORMALIZE", default=True)):
+        x = _robust_normalize_1d(x)
+
+    # Very mild robust clipping to prevent single-sample spikes from dominating.
+    # Set emg_pre_clip_robust_z <= 0 to disable.
+    clip_z = float(_cfg(config, "emg_pre_clip_robust_z", "EMG_PRE_CLIP_ROBUST_Z", default=8.0))
+    if clip_z > 0:
+        x = np.clip(x, -clip_z, clip_z).astype(np.float32)
+        # Re-normalize after clipping so true-dB scaling remains stable.
+        if bool(_cfg(config, "emg_robust_normalize", "EMG_ROBUST_NORMALIZE", default=True)):
+            x = _robust_normalize_1d(x)
+
+    return x.astype(np.float32)
+
+
+def _calculate_coeff_true_db(eeg: np.ndarray, noise: np.ndarray, snr_db: float) -> float:
+    """
+    Desired:
+        snr_db = 20 * log10(RMS(eeg) / RMS(coeff * noise))
+
+    Therefore:
+        coeff = RMS(eeg) / (RMS(noise) * 10^(snr_db / 20))
+    """
+    amp_ratio = 10.0 ** (float(snr_db) / 20.0)
+    return _rms(eeg) / (_rms(noise) * amp_ratio + 1e-12)
+
+
+def _apply_single_channel_caps(
+    eeg: np.ndarray,
+    artifact: np.ndarray,
+    snr_db: float,
+    config: Dict[str, Any],
+    noise_type: str,
+) -> Tuple[np.ndarray, int]:
+    noise_type = str(noise_type).upper()
+
+    if noise_type != "EMG":
+        return artifact.astype(np.float32), 0
+
+    realistic_emg = bool(_cfg(config, "realistic_emg", "REALISTIC_EMG", default=True))
+    apply_cap = bool(_cfg(config, "apply_local_cap", "APPLY_LOCAL_CAP", default=realistic_emg))
+    if not apply_cap:
+        return artifact.astype(np.float32), 0
+
+    capped = 0
+    artifact = np.asarray(artifact, dtype=np.float32)
+
+    # Global RMS ratio is the only available dominance measure in single-channel data.
+    # Positive SNR samples should already be mild. Negative SNR samples are allowed
+    # to be stronger, but not unbounded.
+    rms_ratio = _rms(artifact) / (_rms(eeg) + 1e-12)
+    cap = (
+        float(_cfg(config, "local_rms_cap_pos_snr", "LOCAL_RMS_CAP_POS_SNR", default=1.20))
+        if snr_db > 0
+        else float(_cfg(config, "local_rms_cap_neg_snr", "LOCAL_RMS_CAP_NEG_SNR", default=2.30))
+    )
+    if rms_ratio > cap:
+        artifact = artifact * (cap / (rms_ratio + 1e-12))
+        capped = 1
+
+    # Peak cap prevents pathological EMG burst spikes from making the target
+    # locally unrecoverable.
+    peak_cap = float(_cfg(config, "peak_ratio_cap", "PEAK_RATIO_CAP", default=8.0))
+    if peak_cap > 0:
+        peak_ratio = float(np.max(np.abs(artifact)) / (np.max(np.abs(eeg)) + 1e-12))
+        if peak_ratio > peak_cap:
+            artifact = artifact * (peak_cap / (peak_ratio + 1e-12))
+            capped = 1
+
+    return artifact.astype(np.float32), capped
+
+
+def _normalize_pair(
+    eeg: np.ndarray,
+    noisy: np.ndarray,
+    config: Dict[str, Any],
+) -> Tuple[np.ndarray, np.ndarray]:
+    mode = str(_cfg(config, "normalize_mode", "NORMALIZE_MODE", default="noisy_std")).lower()
+
+    eeg = np.asarray(eeg, dtype=np.float32)
+    noisy = np.asarray(noisy, dtype=np.float32)
+
+    if mode in ("none", "raw", "false"):
+        return eeg.astype(np.float32), noisy.astype(np.float32)
+
+    if mode in ("noisy_std", "std_noisy"):
+        std_value = float(np.std(noisy))
+        if (not np.isfinite(std_value)) or std_value < EPS:
+            std_value = 1.0
+        return (eeg / std_value).astype(np.float32), (noisy / std_value).astype(np.float32)
+
+    if mode in ("pair_standardize", "standardize_pair"):
+        eeg0 = eeg - np.mean(eeg)
+        noisy0 = noisy - np.mean(noisy)
+        std_value = float(np.std(noisy0))
+        if (not np.isfinite(std_value)) or std_value < EPS:
+            std_value = 1.0
+        return (eeg0 / std_value).astype(np.float32), (noisy0 / std_value).astype(np.float32)
+
+    raise ValueError(f"Unknown normalize_mode: {mode}")
+
+
+def _mix_and_normalize(
+    eeg: np.ndarray,
+    noise: np.ndarray,
+    snr_db: float,
+    config: Dict[str, Any],
+    noise_type: str,
+):
+    eeg = np.asarray(eeg, dtype=np.float32)
+    noise = _preprocess_noise_epoch(noise, config, noise_type)
+
+    coeff = _calculate_coeff_true_db(eeg, noise, snr_db)
+    artifact_raw = coeff * noise
+    artifact_raw, cap_applied = _apply_single_channel_caps(eeg, artifact_raw, snr_db, config, noise_type)
+
+    noisy_raw = eeg + artifact_raw
+
+    mode = str(_cfg(config, "normalize_mode", "NORMALIZE_MODE", default="noisy_std")).lower()
+
+    if mode in ("none", "raw", "false"):
+        target = eeg.astype(np.float32)
+        feature = noisy_raw.astype(np.float32)
+        artifact_norm = artifact_raw.astype(np.float32)
+
+    elif mode in ("noisy_std", "std_noisy"):
+        # EEGDenoiseNet-style pair normalization:
+        # clean/noisy/artifact must use the same denominator.
+        std_value = float(np.std(noisy_raw))
+        if (not np.isfinite(std_value)) or std_value < EPS:
+            std_value = 1.0
+        target = (eeg / std_value).astype(np.float32)
+        feature = (noisy_raw / std_value).astype(np.float32)
+        artifact_norm = (artifact_raw / std_value).astype(np.float32)
+
+    elif mode in ("pair_standardize", "standardize_pair"):
+        # If pair centering is requested, diagnose the additive component
+        # under the same noisy std. This keeps effective_snr interpretable.
+        eeg0 = eeg - np.mean(eeg)
+        noisy0 = noisy_raw - np.mean(noisy_raw)
+        artifact0 = artifact_raw - np.mean(artifact_raw)
+        std_value = float(np.std(noisy0))
+        if (not np.isfinite(std_value)) or std_value < EPS:
+            std_value = 1.0
+        target = (eeg0 / std_value).astype(np.float32)
+        feature = (noisy0 / std_value).astype(np.float32)
+        artifact_norm = (artifact0 / std_value).astype(np.float32)
+
+    else:
+        raise ValueError(f"Unknown normalize_mode: {mode}")
+
+    eff_snr = 20.0 * np.log10((_rms(target) + 1e-12) / (_rms(artifact_norm) + 1e-12))
+    rms_ratio = (_rms(artifact_norm) / (_rms(target) + 1e-12))
+    peak_ratio = float(np.max(np.abs(artifact_norm)) / (np.max(np.abs(target)) + 1e-12))
+    noisy_cc = _safe_cc(target, feature)
+
+    target = np.nan_to_num(target, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    feature = np.nan_to_num(feature, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+    stats = {
+        "target_snr": float(snr_db),
+        "effective_snr": float(eff_snr),
+        "rms_ratio": float(rms_ratio),
+        "peak_ratio": float(peak_ratio),
+        "noisy_cc": float(noisy_cc),
+        "cap_applied": float(cap_applied),
+    }
+
+    return target, feature, stats
+
+
+
+# ============================================================
+# Dataset construction
+# ============================================================
+def _empty_stats(n: int) -> Dict[str, np.ndarray]:
+    return {
+        "target_snr": np.zeros((n,), dtype=np.float32),
+        "effective_snr": np.zeros((n,), dtype=np.float32),
+        "rms_ratio": np.zeros((n,), dtype=np.float32),
+        "peak_ratio": np.zeros((n,), dtype=np.float32),
+        "noisy_cc": np.zeros((n,), dtype=np.float32),
+        "cap_applied": np.zeros((n,), dtype=np.float32),
+    }
+
+
+def _build_snr_sampled_set(
+    eeg: np.ndarray,
+    noise: np.ndarray,
+    config: Dict[str, Any],
+    noise_type: str,
+    seed: int,
+):
+    rng = np.random.default_rng(seed)
+    n, length = eeg.shape
+
+    clean = np.zeros((n, 1, length), dtype=np.float32)
+    noisy = np.zeros((n, 1, length), dtype=np.float32)
+    stats = _empty_stats(n)
+
+    snr_db_all = _sample_snr_values(config, rng, n, noise_type)
+
+    for i in range(n):
+        target, feature, st = _mix_and_normalize(eeg[i], noise[i], float(snr_db_all[i]), config, noise_type)
+        clean[i, 0] = target
+        noisy[i, 0] = feature
+        for k in stats:
+            stats[k][i] = st[k]
+
+    return clean, noisy, stats
+
+
+def _build_fixed_snr_grid_set(
+    eeg: np.ndarray,
+    noise: np.ndarray,
+    config: Dict[str, Any],
+    noise_type: str,
+):
+    n, length = eeg.shape
+    snr_grid = _get_test_snr_grid(config)
+    num_snr = len(snr_grid)
+
+    clean_all = np.zeros((num_snr, n, 1, length), dtype=np.float32)
+    noisy_all = np.zeros((num_snr, n, 1, length), dtype=np.float32)
+    stats_by_snr = []
+
+    for s, snr_db in enumerate(snr_grid):
+        stats = _empty_stats(n)
+        for i in range(n):
+            target, feature, st = _mix_and_normalize(eeg[i], noise[i], float(snr_db), config, noise_type)
+            clean_all[s, i, 0] = target
+            noisy_all[s, i, 0] = feature
+            for k in stats:
+                stats[k][i] = st[k]
+        stats_by_snr.append(stats)
+
+    clean_all = clean_all.reshape(-1, 1, length)
+    noisy_all = noisy_all.reshape(-1, 1, length)
+
+    return clean_all.astype(np.float32), noisy_all.astype(np.float32), snr_grid, stats_by_snr
+
+
+# ============================================================
+# Diagnostics
+# ============================================================
+def _pct(x: np.ndarray) -> np.ndarray:
+    return np.percentile(np.asarray(x, dtype=np.float64), [0, 25, 50, 75, 100])
+
+
+def _print_stats(prefix: str, stats: Dict[str, np.ndarray]):
+    print(
+        f"{prefix}: "
+        f"target_snr={_pct(stats['target_snr'])}, "
+        f"effective_snr={_pct(stats['effective_snr'])}, "
+        f"rms_ratio={_pct(stats['rms_ratio'])}, "
+        f"peak_ratio={_pct(stats['peak_ratio'])}, "
+        f"noisy_cc={_pct(stats['noisy_cc'])}, "
+        f"cap_rate={float(np.mean(stats['cap_applied'])):.4f}"
+    )
+
+
+def _print_test_grid_stats(snr_grid: np.ndarray, stats_by_snr: List[Dict[str, np.ndarray]]):
+    print("Test SNR grid diagnostics:")
+    for i, snr_db in enumerate(snr_grid):
+        st = stats_by_snr[i]
+        print(
+            f"  block {i:02d} | target={float(snr_db):7.2f} dB | "
+            f"eff_median={float(np.median(st['effective_snr'])):8.3f} dB | "
+            f"rms_ratio_median={float(np.median(st['rms_ratio'])):7.3f} | "
+            f"peak_ratio_95={float(np.percentile(st['peak_ratio'], 95)):7.3f} | "
+            f"noisy_cc_median={float(np.median(st['noisy_cc'])):7.3f} | "
+            f"cap_rate={float(np.mean(st['cap_applied'])):6.3f}"
+        )
+
+
+def _print_snr_mixture(config: Dict[str, Any], noise_type: str):
+    noise_type = str(noise_type).upper()
+    mixture = _cfg(config, "SNR_MIXTURE", "snr_mixture", default=None)
+    if mixture is None and bool(_cfg(config, "realistic_emg", "REALISTIC_EMG", default=(noise_type == "EMG"))) and noise_type == "EMG":
+        mixture = DEFAULT_EMG_SNR_MIXTURE
+
+    if mixture is None:
+        snr_range = _cfg(config, "snr_range", "SNR_RANGE", default=(-7.0, 4.0) if noise_type == "EMG" else (-7.0, 2.0))
+        print(f"SNR sampling: uniform range {tuple(float(x) for x in snr_range)} dB")
+        return
+
+    mixture = _validate_mixture(mixture)
+    probs = np.asarray([x[0] for x in mixture], dtype=np.float64)
+    probs = probs / probs.sum()
+    mean_est = 0.0
+    print("SNR sampling: mixture")
+    for p, item in zip(probs, mixture):
+        _, lo, hi = item
+        mean_est += float(p) * (float(lo) + float(hi)) / 2.0
+        print(f"  p={float(p):.3f}, range=[{float(lo):.2f}, {float(hi):.2f}] dB")
+    print(f"  approximate mean SNR: {mean_est:.3f} dB")
+
+
+# ============================================================
+# YAML config helper
+# ============================================================
+def load_config_from_yaml(yaml_path: str) -> Dict[str, Any]:
+    """
+    Load dataset config from a YAML file.
+
+    This helper is optional. Existing training scripts can still pass a dict
+    directly to get_EEGDenoiseNet_dataset(config).
+    """
+    if yaml is None:
+        raise ImportError("PyYAML is required for load_config_from_yaml. Install with: pip install pyyaml")
+
+    with open(yaml_path, "r", encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+
+    if config is None:
+        raise ValueError(f"Empty YAML config: {yaml_path}")
+    if not isinstance(config, dict):
+        raise TypeError(f"YAML config must be a mapping/dict, got {type(config)}")
+    return config
+
+
+def get_EEGDenoiseNet_dataset_from_yaml(yaml_path: str):
+    """
+    Convenience API:
+        train_set, val_set, test_set = get_EEGDenoiseNet_dataset_from_yaml("config.yaml")
+    """
+    config = load_config_from_yaml(yaml_path)
+    return get_EEGDenoiseNet_dataset(config)
+
+
+# ============================================================
+# Public API
+# ============================================================
+def get_EEGDenoiseNet_dataset(config: Dict[str, Any]):
+    """
+    Drop-in EEGDenoiseNet dataset API.
+
+    Args:
+        config: dict with at least:
+            file_path: path to EEGDenoiseNet folder
+            noise_type: "EMG" or "EOG"
+            combin_num: random recombination multiplier
+
+    Returns:
+        train_set, val_set, test_set
+        where each set is TensorDataset(clean, noisy)
+    """
+    if config is None:
+        raise ValueError("config must be a dict")
+
+    file_path = str(_cfg(config, "file_path", "FILE_PATH", default="./data/EEGDenoiseNet"))
+    noise_type = str(_cfg(config, "noise_type", "NOISE_TYPE", default="EMG")).upper()
+    combin_num = int(_cfg(config, "combin_num", "COMBIN_NUM", default=11))
+    seed = int(_cfg(config, "seed", "SEED", default=DEFAULT_SEED))
+    split_ratio = _resolve_split_ratio(config)
+
+    np.random.seed(seed)
+    random.seed(seed)
+
+    EEG_all, noise_all, eeg_path, noise_path = _load_eegdenoisenet_arrays(file_path, noise_type, seed)
+
+    train_eeg, train_noise, val_eeg, val_noise, test_eeg, test_noise = _split_by_ratio(EEG_all, noise_all, config)
+
+    # Recombine splits independently.
+    np.random.seed(seed + 101)
+    train_eeg = _random_signal(train_eeg, combin_num)
+    np.random.seed(seed + 102)
+    train_noise = _random_signal(train_noise, combin_num)
+
+    np.random.seed(seed + 201)
+    val_eeg = _random_signal(val_eeg, combin_num)
+    np.random.seed(seed + 202)
+    val_noise = _random_signal(val_noise, combin_num)
+
+    np.random.seed(seed + 301)
+    test_eeg = _random_signal(test_eeg, combin_num)
+    np.random.seed(seed + 302)
+    test_noise = _random_signal(test_noise, combin_num)
+
+    y_train, X_train, stats_train = _build_snr_sampled_set(
+        train_eeg, train_noise, config, noise_type, seed + 1001
+    )
+    y_val, X_val, stats_val = _build_snr_sampled_set(
+        val_eeg, val_noise, config, noise_type, seed + 1002
+    )
+
+    test_snr_mode = str(_cfg(config, "test_snr_mode", "TEST_SNR_MODE", default="grid")).lower()
+    if test_snr_mode in ("grid", "fixed", "fixed_grid"):
+        y_test, X_test, snr_grid, stats_test_grid = _build_fixed_snr_grid_set(
+            test_eeg, test_noise, config, noise_type
+        )
+        test_desc = f"fixed grid {list(map(float, snr_grid))} dB; flattened contiguous SNR blocks"
+        stats_test_sampled = None
+    elif test_snr_mode in ("mixture", "sampled", "random"):
+        y_test, X_test, stats_test_sampled = _build_snr_sampled_set(
+            test_eeg, test_noise, config, noise_type, seed + 1003
+        )
+        snr_grid, stats_test_grid = None, None
+        test_desc = "sampled from the same SNR distribution as train/val"
+    else:
+        raise ValueError(f"Unknown test_snr_mode: {test_snr_mode}")
+
+    print("=" * 80)
+    print("EEGDenoiseNet realistic single-channel loader")
+    print("External API: get_EEGDenoiseNet_dataset(config) -> train_set, val_set, test_set")
+    print("Return convention: TensorDataset(clean, noisy)")
+    print("True-dB formula: coeff = RMS(eeg) / (RMS(noise) * 10^(snr_db/20))")
+    print("Normalization mode:", str(_cfg(config, "normalize_mode", "NORMALIZE_MODE", default="noisy_std")))
+    print("Realistic EMG mode:", bool(_cfg(config, "realistic_emg", "REALISTIC_EMG", default=(noise_type == "EMG"))))
+    print(f"noise_type: {noise_type}")
+    print(f"loaded EEG:   {eeg_path}")
+    print(f"loaded noise: {noise_path}")
+    print(f"aligned EEG/noise: {EEG_all.shape}, {noise_all.shape}")
+    print(f"combin_num: {combin_num}")
+    print(f"Split ratio: train={split_ratio[0]:.3f}, val={split_ratio[1]:.3f}, test={split_ratio[2]:.3f}")
+    _print_snr_mixture(config, noise_type)
+    print(f"test mode: {test_desc}")
+    print(f"train clean/noisy: {y_train.shape}, {X_train.shape}")
+    print(f"val clean/noisy:   {y_val.shape}, {X_val.shape}")
+    print(f"test clean/noisy:  {y_test.shape}, {X_test.shape}")
+    _print_stats("Train diagnostics", stats_train)
+    _print_stats("Val diagnostics", stats_val)
+    if stats_test_grid is not None:
+        _print_test_grid_stats(snr_grid, stats_test_grid)
+    else:
+        _print_stats("Test diagnostics", stats_test_sampled)
+    print("=" * 80)
+
+    train_set = TensorDataset(torch.from_numpy(y_train).float(), torch.from_numpy(X_train).float())
+    val_set = TensorDataset(torch.from_numpy(y_val).float(), torch.from_numpy(X_val).float())
+    test_set = TensorDataset(torch.from_numpy(y_test).float(), torch.from_numpy(X_test).float())
+
+    return train_set, val_set, test_set
+
+
+# Backward-compatible alias for older typo/name used in some projects.
+def get_EEGNDenoiseNet_dataset(config: Dict[str, Any]):
+    return get_EEGDenoiseNet_dataset(config)
+
+
+def select_test_snr_block(test_set: TensorDataset, snr_index: int, num_test_snr: Optional[int] = None) -> TensorDataset:
+    """
+    Helper for fixed-grid test mode.
+
+    If test_snr_grid is [-7, -5, -2, 0, 2, 6, 12], then:
+        snr_index=0 -> -7 dB block
+        snr_index=1 -> -5 dB block
+        ...
+
+    This function is optional. The main required API is get_EEGDenoiseNet_dataset.
+    """
+    clean_all, noisy_all = test_set.tensors
+
+    if clean_all.dim() != 3:
+        raise ValueError(f"Expected test tensors with shape [N, 1, L], got {clean_all.shape}")
+
+    total = int(clean_all.shape[0])
+    if num_test_snr is None:
+        # Default grid length.
+        num_test_snr = len(DEFAULT_TEST_SNR_GRID)
+
+    if total % int(num_test_snr) != 0:
+        raise ValueError(f"Test length {total} is not divisible by num_test_snr={num_test_snr}")
+
+    n_per = total // int(num_test_snr)
+    start = int(snr_index) * n_per
+    end = (int(snr_index) + 1) * n_per
+
+    if start < 0 or end > total:
+        raise IndexError(f"snr_index={snr_index} is out of range for num_test_snr={num_test_snr}")
+
+    return TensorDataset(clean_all[start:end], noisy_all[start:end])

@@ -1,0 +1,7 @@
+X_path: ./data/Motion/windowed_X_512Hz.npy     # 含噪 EEG（输入信号）
+Y_path: ./data/Motion/windowed_Y_512Hz.npy     # 纯净 EEG（标签信号
+
+#数据形状
+channels: 1
+seq_len : 512
+sample_rate : 512

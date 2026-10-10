@@ -1,0 +1,11 @@
+numpy>=1.23
+scipy>=1.9
+scikit-learn>=1.1
+PyYAML>=6.0
+tqdm>=4.64
+pandas>=1.5
+matplotlib>=3.6
+torch>=2.0
+# Optional for Mamba2 backend. Install manually if your CUDA/PyTorch versions support it:
+# causal-conv1d
+# mamba-ssm

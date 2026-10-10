@@ -1,0 +1,186 @@
+# SSED + Mimetic real facial sEMG V4.3 in-memory dataset config
+# Put this file under config/config_dataset/ if your main.py loads dataset configs from there.
+# This config is consumed by SSED_EMGDataset.py:get_SSED_EMG_dataset(config).
+
+# -------------------- paths --------------------
+# Clean SSED EEG .mat file. It should contain sim1_resampled ... sim54_resampled.
+PURE_DATA_MAT: ./data/SSED_multi_channel/Pure_Data.mat
+
+# Mimetic Interfaces Facial Surface EMG Dataset 2015 zip file or extracted root directory.
+# The loader reads Data/dataXXA.mat and Data/dataXXB.mat directly from this zip.
+MIMETIC_SOURCE: ./data/SSED_EMG/Mimetic_Interfaces-Facial_Surface_EMG_Dataset_2015.zip
+
+# -------------------- SSED EEG --------------------
+SSED_NUM_RECORDS: 54
+SSED_ORIG_FS: 200
+FOLD: 1
+EEG_BANDPASS: [0.5, 40.0]
+
+# -------------------- Mimetic EMG --------------------
+MIMETIC_ORIG_FS: 2048
+EMG_NOTCH: 50.0
+# Continuous real Mimetic sEMG is filtered first, then downsampled and segmented.
+# This keeps low-frequency EMG leakage but avoids 0-5 Hz drift dominance.
+EMG_CACHE_BANDPASS: [8.0, 40.0]
+EMG_DROP_LOW_RMS_QUANTILE: 0.10
+
+# Subject-disjoint EMG split.
+EMG_SUBJECT_SPLIT:
+  train: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  val: [11, 12]
+  test: [13, 14, 15]
+
+# -------------------- target windows --------------------
+TARGET_FS: 256
+WINDOW_LEN: 512
+STRIDE_TRAIN: 256
+STRIDE_EVAL: 256
+TRAIN_OFFSETS: [0, 128]
+EVAL_OFFSETS: [0]
+REPEAT_PER_CLEAN:
+  train: 3
+  val: 1
+  test: 1
+
+# Optional final paired standardization after synthesis.
+# Keep false to preserve V4.3 amplitude/SNR semantics.
+STANDARDIZE_PAIR: false
+
+# -------------------- EMG source shaping --------------------
+# This shapes real sEMG windows in frequency domain; it does NOT generate synthetic carrier.
+APPLY_RANDOM_EMG_BAND_SHAPING: true
+EMG_BAND_SHAPING_CHOICES:
+  - [0.15, 8.0, 35.0]
+  - [0.25, 10.0, 40.0]
+  - [0.35, 15.0, 40.0]
+  - [0.25, 20.0, 40.0]
+EMG_BAND_SHAPE_TRANSITION_HZ: 3.0
+
+SOURCE_GAIN_RANGE: [0.90, 1.12]
+SOURCE_SIGN_FLIP_PROB: 0.50
+SOURCE_DROPOUT_PROB: 0.10
+
+# Mimetic is right-face sEMG. For the most conservative dissertation version keep mirroring disabled.
+MIRROR_TRAIN_PROB: 0.0
+MIRROR_EVAL_PROB: 0.0
+
+# -------------------- SNR distribution --------------------
+# SNR_MIXTURE:
+#   - [0.15, 8.0, 15.0]
+#   - [0.25, 3.0, 8.0]
+#   - [0.35, -2.0, 3.0]
+#   - [0.20, -5.0, -2.0]
+#   - [0.05, -8.0, -5.0]
+
+SNR_MIXTURE:
+  - [0.10, 8.0, 15.0]
+  - [0.20, 3.0, 8.0]
+  - [0.35, -2.0, 3.0]
+  - [0.25, -5.0, -2.0]
+  - [0.10, -8.0, -5.0]
+
+APPLY_ACTIVE_REGION_SNR: true
+LOCAL_DOM_CAP_POS_SNR: 1.5
+LOCAL_DOM_CAP_NEG_SNR: 3.0
+
+# Do not filter each 2 s noisy EEG window. This avoids short-window filtfilt edge artifacts.
+APPLY_FINAL_NOISY_BANDPASS: false
+FINAL_NOISY_BANDPASS: [0.5, 40.0]
+
+# -------------------- quality control --------------------
+ENABLE_QUALITY_CHECK: true
+QUALITY_MAX_RETRY: 30
+HIGH_BAND: [25.0, 40.0]
+HIGH_BAND_GAIN_MIN: 1.01
+BURST_SCORE_MIN: 1.02
+ENABLE_PSD_RATIO_QC: true
+PSD_RATIO_BAND: [8.0, 40.0]
+ARTIFACT_PSD_PEAK_RATIO_MAX: 10.0
+ARTIFACT_BANDPOWER_RATIO_MAX: 7.0
+
+# -------------------- 19-channel SSED montage --------------------
+CHANNEL_NAMES:
+  - Fp1
+  - Fp2
+  - F7
+  - F3
+  - Fz
+  - F4
+  - F8
+  - T3
+  - C3
+  - Cz
+  - C4
+  - T4
+  - T5
+  - P3
+  - Pz
+  - P4
+  - T6
+  - O1
+  - O2
+
+POSTERIOR_CHANNELS: [P3, Pz, P4, O1, O2]
+POSTERIOR_ATTENUATION_RANGE: [0.55, 0.85]
+
+# Approximate 10-20 2D coordinates used only for topology-aware spatial projection.
+EEG_1020_POS:
+  Fp1: [-0.35, 1.00]
+  Fp2: [0.35, 1.00]
+  F7: [-0.85, 0.55]
+  F3: [-0.40, 0.55]
+  Fz: [0.00, 0.60]
+  F4: [0.40, 0.55]
+  F8: [0.85, 0.55]
+  T3: [-1.00, 0.00]
+  C3: [-0.45, 0.00]
+  Cz: [0.00, 0.00]
+  C4: [0.45, 0.00]
+  T4: [1.00, 0.00]
+  T5: [-0.85, -0.55]
+  P3: [-0.40, -0.55]
+  Pz: [0.00, -0.60]
+  P4: [0.40, -0.55]
+  T6: [0.85, -0.55]
+  O1: [-0.35, -1.00]
+  O2: [0.35, -1.00]
+
+RIGHT_MUSCLE_ANCHORS:
+  corrugator: [0.35, 1.16]
+  orbicularis_oculi: [0.55, 1.05]
+  zygomaticus: [0.95, 0.46]
+  orbicularis_oris: [0.88, 0.25]
+  masseter: [1.10, -0.05]
+
+MUSCLE_SIGMA:
+  corrugator: 0.38
+  orbicularis_oculi: 0.36
+  zygomaticus: 0.48
+  orbicularis_oris: 0.45
+  masseter: 0.52
+
+MUSCLE_ACTIVE_CH:
+  corrugator: [F4, F8, Fp2, Fz]
+  orbicularis_oculi: [F4, F8, Fp2, Fz]
+  zygomaticus: [C4, F4, F8, Fp2, T4]
+  orbicularis_oris: [F4, F8, Fp2, T4]
+  masseter: [C4, F8, T4, T6]
+
+SPATIAL_SIGMA_JITTER: [0.90, 1.15]
+SPATIAL_WEIGHT_JITTER: [0.90, 1.10]
+LEAKAGE_RANGE: [0.015, 0.050]
+
+# -------------------- reproducibility/debug --------------------
+SEED: 42
+# Optional debug caps. Set <=0 or omit for full data.
+max_train_samples: 0
+max_val_samples: 0
+max_test_samples: 0
+
+channels: 19
+seq_len: 512
+sample_rate: 256
+
+# RUN_SANITY_CHECK: true
+# SANITY_SEED: 123
+# test_batch_size: 64

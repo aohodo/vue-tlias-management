@@ -1,0 +1,17 @@
+noise_path: ./data/SSED_multi_channel/Contaminated_Data.mat
+EEG_path: ./data/SSED_multi_channel/Pure_Data.mat
+
+channels: 19
+seq_len: 512
+sample_rate: 256
+
+split_seed: 3407
+train_ratio: 0.8
+val_ratio: 0.1
+test_ratio: 0.1
+
+stride_train: 256
+stride_eval: 256
+
+train_offsets: [0, 64, 128, 192]
+eval_offsets: [0]

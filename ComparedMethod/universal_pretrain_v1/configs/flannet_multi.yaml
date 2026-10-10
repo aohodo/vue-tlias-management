@@ -1,0 +1,32 @@
+seed: 42
+experiment:
+  name: FLANNET_UniversalMultiV1
+  model: flannet
+  data_config: experiments/universal_pretrain_v1/universal_multi_v1.yaml
+  deterministic_train: false
+  out_dir: output/universal_compare_v1/flannet_multi
+  channels: 19
+  seq_len: 512
+model:
+  base_channels: 64
+  fs: 256
+  ssafe_blocks: 3
+  heads: 4
+  dropout: 0.1
+  disc_base: 64
+train:
+  device: cuda:0
+  epochs: 100
+  batch_size: 128
+  test_batch_size: 32
+  lr: 0.00005
+  min_lr: 0.000005
+  alpha: 0.05
+  beta: 0.3
+  num_workers: 4
+  grad_clip: 1.0
+  eval_every: 1
+  early_patience: 15
+  early_min_delta: 0.0
+  benchmark_warmup_batches: 2
+  benchmark_batches: 20

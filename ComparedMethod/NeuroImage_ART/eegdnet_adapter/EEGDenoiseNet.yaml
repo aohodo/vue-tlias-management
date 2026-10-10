@@ -1,0 +1,126 @@
+# ========= EEGDenoiseNet V5.0 配置 =========
+# 配套文件：EEGDenoiseNetDataset_V5_0.py
+#
+# 目标：
+#   1. 以 V4.11 作为正式稳定基线。
+#   2. noise_type: EMG -> 保留 V4.3/V4.11 的 EMG realistic 逻辑，不改动。
+#   3. noise_type: EOG -> 保留 V4.11 true-RMS-dB + noisy_std + legacy test protocol。
+#   4. 仅把 EOG train 改成在线混合：每次 __getitem__ 动态抽 clean / EOG / SNR。
+#   5. val/test 仍然固定生成，便于每轮评估可复现。
+
+# ========= 基础配置 =========
+file_path: ./data/EEGDenoiseNet/
+noise_type: EMG 
+seed: 42
+
+# EOG legacy/stable 分支中对应旧代码 copy_num。
+combin_num: 10
+
+# 外部仍然返回 train/val/test。
+split_ratio: [0.8, 0.1, 0.1]
+
+channels: 1
+seq_len: 512
+sample_rate: 256
+
+# ========= 测试配置 =========
+test_snr_mode: grid
+
+# V4.11 使用标准 true-RMS-dB 解释，因此这里的 -7/-5/.../12 就是实际 RMS SNR block。
+# 如果 test_model 里有单独 config，需要同步保持这个列表。
+test_snr_grid: [-7.0, -5.0, -2.0, 0.0, 2.0, 6.0, 12.0]
+
+# ========= EOG standardized true-RMS 分支 =========
+eog_legacy_dataset: true
+
+# V4.11 关键改动：不用旧 power10，改为严格 RMS-dB。
+eog_legacy_snr_formula: true_rms_db
+
+# 保留旧 data_input.py 风格的稳定归一化：clean/noisy 同除以 std(noisy)。
+eog_legacy_normalize_mode: noisy_std
+
+# 旧数据不做去中心，保持 false；如需消除直流漂移，可单独做 ablation。
+eog_legacy_center: false
+
+# 与 split_ratio 的 test 比例一致。
+eog_legacy_test_size: 0.1
+
+# V4.11 关键改动：EOG train/val 使用自己的 SNR mixture，不复用 EMG mixture。
+# 目的：覆盖 fixed-grid test 中的低、中、高 SNR，减少高 SNR 过度去噪。
+eog_legacy_snr_mixture:
+  - [0.12, -7.0, -5.0]   # severe EOG
+  - [0.18, -5.0, -2.0]   # strong EOG
+  - [0.25, -2.0, 2.0]    # clear EOG
+  - [0.20, 2.0, 6.0]     # moderate/mild EOG
+  - [0.18, 6.0, 12.0]    # mild EOG
+  - [0.07, 12.0, 16.0]   # very mild tail, protects high-SNR signals
+
+# eog_legacy_snr_mixture:
+#   - [0.22, -7.0, -5.0]
+#   - [0.25, -5.0, -2.0]
+#   - [0.23, -2.0, 2.0]
+#   - [0.15, 2.0, 6.0]
+#   - [0.10, 6.0, 12.0]
+#   - [0.05, 12.0, 16.0]
+  # - [0.10, 12.0, 22.0]
+  # - [0.20, 6.0, 12.0]
+  # - [0.30, 2.0, 6.0]
+  # - [0.25, -2.0, 2.0]
+  # - [0.10, -5.0, -2.0]
+  # - [0.05, -8.0, -5.0]
+
+
+# fallback；只有 eog_legacy_snr_mixture: null 时才使用。
+eog_legacy_lr_db: [-7.0, 12.0]
+
+
+# ========= V5.0 在线训练混合 =========
+# 仅 EOG legacy/stable 分支使用；EMG 分支不受影响。
+# train_set 不再是 TensorDataset，而是 Dataset；DataLoader 正常可用。
+# val_set/test_set 仍是固定 TensorDataset。
+online_train_mixing: true
+
+# 每个 epoch 看到多少个在线样本。null 表示沿用 V4.11 离线训练集切分后的长度。
+eog_online_epoch_size: null
+eog_online_epoch_multiplier: 1.0
+
+# 为了先单独验证“在线抽样”是否有效，默认不引入额外 EOG 增强。
+# 后续 ablation 可以只打开 shift 或 polarity。
+eog_online_random_polarity: false
+eog_online_random_shift: false
+eog_online_max_shift: 16
+
+# SNR 抽样后再加一个很小的 dB jitter；默认关闭，避免改变 V4.11 分布。
+eog_online_snr_jitter_db: 0.0
+
+# 打印 online train 分布诊断时抽多少样本。
+eog_online_diagnostic_samples: 1024
+
+# ========= EMG V4.3 分支配置 =========
+# 以下仅 noise_type=EMG 时生效。保持 V4.3/V4.10 逻辑。
+snr_range: [-7.0, 2.0]
+
+realistic_emg: true
+
+snr_mixture:
+  - [0.10, 12.0, 22.0]
+  - [0.20, 6.0, 12.0]
+  - [0.30, 2.0, 6.0]
+  - [0.25, -2.0, 2.0]
+  - [0.10, -5.0, -2.0]
+  - [0.05, -8.0, -5.0]
+
+emg_center: true
+emg_fft_bandpass: true
+emg_bandpass: [8.0, 40.0]
+emg_band_transition_hz: 3.0
+emg_robust_normalize: true
+emg_pre_clip_robust_z: 8.0
+
+apply_local_cap: true
+local_rms_cap_pos_snr: 1.20
+local_rms_cap_neg_snr: 2.30
+peak_ratio_cap: 8.0
+
+# EMG V4.3 默认使用 noisy_std。
+normalize_mode: noisy_std

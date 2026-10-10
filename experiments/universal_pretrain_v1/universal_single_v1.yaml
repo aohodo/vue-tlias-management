@@ -1,0 +1,39 @@
+dataset:
+  mode: single
+  channels: 1
+  seq_len: 512
+  seed: 42
+  sample_weights: {eog: 0.25, emg: 0.25, mixed: 0.20, near_clean: 0.20, identity: 0.10}
+  snr_mixture: [[0.10, 12, 22], [0.20, 6, 12], [0.30, 2, 6], [0.25, -2, 2], [0.10, -5, -2], [0.05, -8, -5]]
+  near_clean_snr_mixture: [[1.0, 12, 25]]
+  normalize_mode: noisy_std
+  temporal_envelope: true
+  random_polarity: true
+  random_shift: true
+loader: {batch_size: 64, test_batch_size: 64, num_workers: 8}
+model: {features: 64}
+sources:
+  eegdenoisenet:
+    path: data/EEGDenoiseNet
+    seq_len: 512
+    sample_rate: 256
+    split_ratio: [0.8, 0.1, 0.1]
+    seed: 42
+    emg_processing: {realistic_emg: true, emg_center: true, emg_fft_bandpass: true, emg_bandpass: [8,40], emg_robust_normalize: true, emg_pre_clip_robust_z: 8}
+training:
+  epochs: 400
+  batch_size: 64
+  lr: 0.001
+  gpu: 0
+  checkpoint_path: output/universal_pretrain_v1/single
+  file_name: UniversalSingleV1
+  T: 12
+  scheduler_type: cosine_alpha
+  cosine_s: 0.008
+  sampling_steps: 10
+  sampling_rho: 1.0
+  loss_type: l1
+  loss_stage1_weight: 0.40
+  loss_stage2_weight: 0.40
+  loss_endpoint_weight: 0.20
+  resample_t_in_loss: true
